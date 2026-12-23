@@ -16,8 +16,10 @@ from typing import Any
 
 import httpx
 
-from .connections import Connection, ConnectionStore, normalize_address
+from .connections import API_PATH, Connection, ConnectionStore, normalize_address
+from .exceptions import LarexActionError
 from .processor import Processor
+from .retry import answered_by_larex
 from .worker import Worker
 
 ENTRY_POINT_GROUP = "larex_actions"
@@ -33,7 +35,7 @@ def main(arguments: list[str] | None = None) -> int:
     options = _parser().parse_args(arguments)
     try:
         return options.command(options)
-    except (CommandError, ValueError) as error:
+    except (CommandError, LarexActionError, OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -96,6 +98,9 @@ async def _run_until_stopped(worker: Worker) -> None:
         with suppress(NotImplementedError):
             asyncio.get_running_loop().add_signal_handler(number, stop.set)
     await worker.run(stop)
+    sys.stdout.flush()
+    logging.shutdown()
+    os._exit(0)
 
 
 def _connect(options: argparse.Namespace) -> int:
@@ -115,11 +120,14 @@ def _connect(options: argparse.Namespace) -> int:
         }
         try:
             request = _checked(client.post("/connect-requests", json=offer)).json()
+            minutes, path = round(request["expiresInSeconds"] / 60), request["approvalPath"]
+            code = request["code"]
         except httpx.TransportError as error:
             raise CommandError(f"LAREX can't be reached: {error}") from error
-        minutes = round(request["expiresInSeconds"] / 60)
-        print(f"Open {address}{request['approvalPath']} as an instance admin and enter this code:")
-        print(f"\n    {request['code']}\n")
+        except (KeyError, TypeError, ValueError) as error:
+            raise CommandError("There is no LAREX at this address") from error
+        print(f"Open {address}{path} as an instance admin and enter this code:")
+        print(f"\n    {code}\n")
         if existing is not None:
             print(f"This processor is already connected as {existing.name}. To keep the")
             print("settings of its Actions, select it under Replace an existing processor.")
@@ -135,21 +143,23 @@ def _connect(options: argparse.Namespace) -> int:
 def _wait_for_token(client: httpx.Client, request: dict[str, Any]) -> tuple[str, str]:
     path = f"/connect-requests/{request['id']}/token"
     headers = {"Authorization": f"Bearer {request['secret']}"}
-    while True:
+    deadline = time.monotonic() + request["expiresInSeconds"] + 30
+    while time.monotonic() < deadline:
         time.sleep(request["pollSeconds"])
         try:
             response = client.post(path, headers=headers)
-        except httpx.TransportError:
+            answer = response.json()
+            if response.is_success and answer["status"] == "approved":
+                return answer["name"], answer["token"]
+        except (httpx.TransportError, KeyError, TypeError, ValueError):
             continue
-        if response.status_code == 429 or response.status_code >= 500:
+        if not answered_by_larex(response):
             continue
         if response.status_code == 403:
             raise CommandError("The connection was declined in LAREX")
         if response.status_code in {401, 410}:
-            raise CommandError("The code has expired; run larex-action connect again")
-        answer = _checked(response).json()
-        if answer["status"] == "approved":
-            return answer["name"], answer["token"]
+            break
+    raise CommandError("The code has expired; run larex-action connect again")
 
 
 def _connections(options: argparse.Namespace) -> int:
@@ -195,7 +205,8 @@ def _checked(response: httpx.Response) -> httpx.Response:
     if response.is_success:
         return response
     if response.is_redirect:
-        raise CommandError(f"LAREX redirects to {response.headers.get('Location')}; use that one")
+        target = response.headers.get("Location", "").partition(API_PATH)[0]
+        raise CommandError(f"LAREX redirects to {target or 'another address'}; use that one")
     if response.status_code == 404:
         raise CommandError("This LAREX is too old, or there is no LAREX at this address")
     if response.status_code == 429:

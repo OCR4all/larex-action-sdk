@@ -27,7 +27,7 @@ from larex_actions import (
     RetryPolicy,
 )
 
-from .conftest import dispatch_payload
+from .conftest import dispatch_payload, larex_error
 
 
 @pytest.mark.asyncio
@@ -1095,7 +1095,7 @@ async def test_check_cancelled_raises_once_grace_has_passed() -> None:
 @pytest.mark.asyncio
 async def test_check_cancelled_raises_when_larex_rejects_the_run() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403)
+        return larex_error(403)
 
     payload = dispatch_payload_model()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
@@ -1168,7 +1168,7 @@ async def test_heartbeat_raises_once_grace_has_passed() -> None:
 @pytest.mark.asyncio
 async def test_heartbeat_raises_when_larex_rejects_the_run() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403)
+        return larex_error(403)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = ActionClient.from_dispatch(dispatch_payload_model(), client=http_client)
@@ -1565,7 +1565,7 @@ async def test_downloads_do_not_retry_client_errors() -> None:
         if request.url.path.endswith("/input"):
             return httpx.Response(200, json=_input_with_xml_file())
         calls += 1
-        return httpx.Response(404)
+        return larex_error(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = ActionClient.from_dispatch(
@@ -1576,6 +1576,38 @@ async def test_downloads_do_not_retry_client_errors() -> None:
             await client.download_bytes(action_input.pages[0].xml[0])
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+async def test_answers_of_a_proxy_are_retried(status_code: int, tmp_path: Path) -> None:
+    calls: Counter[str] = Counter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        operation = request.url.path
+        calls[operation] += 1
+        if calls[operation] == 1:
+            return httpx.Response(status_code, text="404 page not found")
+        if operation.endswith("/input"):
+            return httpx.Response(200, json=_input_with_xml_file())
+        if operation.endswith("/heartbeat"):
+            return httpx.Response(200, json={"cancelRequested": False})
+        if operation.endswith("/results"):
+            return httpx.Response(200, json={"status": "COMPLETED"})
+        return httpx.Response(200, content=b"<PcGts/>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = ActionClient.from_dispatch(
+            dispatch_payload_model(), client=http_client, retry=RetryPolicy(backoff=0)
+        )
+        action_input = await client.pull_input()
+        await client.heartbeat(50)
+        path = await client.download_to_path(action_input.pages[0].xml[0], tmp_path / "1.xml")
+        await client.complete()
+
+    assert path.read_bytes() == b"<PcGts/>"
+    assert len(calls) == 4
+    assert set(calls.values()) == {2}
 
 
 def dispatch_payload_model(**overrides: Any):

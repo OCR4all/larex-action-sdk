@@ -48,7 +48,7 @@ from .models import (
     RunStatus,
 )
 from .results import ResultBuilder
-from .retry import RetryPolicy
+from .retry import RetryPolicy, is_retryable
 
 ParameterModelT = TypeVar("ParameterModelT", bound=BaseModel)
 
@@ -195,9 +195,14 @@ class ActionClient:
     def finished(self) -> bool:
         return self._finished or self._cancelled_reported
 
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
     def record_heartbeat(self, *, cancel_requested: bool) -> None:
         self._last_heartbeat_at = time.monotonic()
-        self._cancel_requested = self._cancel_requested or cancel_requested
+        if cancel_requested:
+            self._cancel_requested = True
 
     async def __aenter__(self) -> ActionClient:
         return self
@@ -332,8 +337,8 @@ class ActionClient:
 
     def _tolerate_heartbeat_failure(self, error: Exception, purpose: str) -> bool:
         if isinstance(error, httpx.HTTPStatusError):
-            status_code = error.response.status_code
-            if status_code < 500 and not _is_retryable_status(status_code):
+            response = error.response
+            if response.status_code < 500 and not is_retryable(response):
                 return False
         silent_seconds = self.seconds_since_last_heartbeat
         if silent_seconds >= self._heartbeat_failure_grace:
@@ -432,10 +437,7 @@ class ActionClient:
                 raise
 
             received_response = response
-            if (
-                _is_retryable_status(received_response.status_code)
-                and attempt < self._retry.heartbeat_attempts
-            ):
+            if is_retryable(received_response) and attempt < self._retry.heartbeat_attempts:
                 retry_delay = self._retry_delay(attempt, received_response)
                 self._log_transport(
                     operation,
@@ -533,6 +535,8 @@ class ActionClient:
                     headers=self._auth_headers(),
                 ) as received_response:
                     response = received_response
+                    if received_response.is_error:
+                        await received_response.aread()
                     received_response.raise_for_status()
                     with target.open("wb") as output:
                         async for chunk in received_response.aiter_bytes():
@@ -854,7 +858,7 @@ class ActionClient:
             received_response = response
             retry_delay = (
                 self._next_result_retry_delay(attempt, received_response, retry_deadline)
-                if _is_retryable_status(received_response.status_code)
+                if is_retryable(received_response)
                 else None
             )
             if retry_delay is not None:
@@ -996,8 +1000,7 @@ class ActionClient:
         **metadata: object,
     ) -> float | None:
         retryable = isinstance(error, httpx.TransportError) or (
-            isinstance(error, httpx.HTTPStatusError)
-            and _is_retryable_status(error.response.status_code)
+            isinstance(error, httpx.HTTPStatusError) and is_retryable(error.response)
         )
         retry_delay = (
             self._next_read_retry_delay(attempt, response, deadline) if retryable else None
@@ -1444,10 +1447,6 @@ def _raise_if_run_failed(response: httpx.Response, data: object) -> None:
     if isinstance(reason, str) and reason:
         message += f": {reason[:_RESULT_ERROR_BODY_LIMIT]}"
     raise ResultSubmissionError(message, request=response.request, response=response)
-
-
-def _is_retryable_status(status_code: int) -> bool:
-    return status_code in {408, 429, 502, 503, 504}
 
 
 _RESULT_ERROR_BODY_LIMIT = 2_048

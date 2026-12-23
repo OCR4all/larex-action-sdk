@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import httpx
+
 
 @dataclass(frozen=True)
 class RetryPolicy:
@@ -29,3 +31,17 @@ class RetryPolicy:
             raise ValueError("result_window must not be negative")
         if self.result_max_attempts is not None and self.result_max_attempts < 1:
             raise ValueError("result_max_attempts must be at least 1")
+
+
+def answered_by_larex(response: httpx.Response) -> bool:
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("status") == response.status_code and "path" in body
+
+
+def is_retryable(response: httpx.Response) -> bool:
+    if response.status_code in {401, 403, 404}:
+        return not answered_by_larex(response)
+    return response.status_code in {408, 429, 502, 503, 504}

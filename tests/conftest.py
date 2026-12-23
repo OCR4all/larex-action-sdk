@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
+
 PROCESSOR_ID = "mock-image-copy"
 
 
@@ -21,3 +23,10 @@ def dispatch_payload(**overrides: Any) -> dict[str, Any]:
     }
     payload.update(overrides)
     return payload
+
+
+def larex_error(status_code: int) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json={"status": status_code, "error": "Refused", "path": "/api/v1/public/actions"},
+    )

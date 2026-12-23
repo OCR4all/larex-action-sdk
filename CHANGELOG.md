@@ -5,6 +5,7 @@
 - **Breaking:** Processors now fetch their runs from LAREX. Declare Actions with `Processor` and definitions with `version: 2`, connect once with `larex-action connect`, and start the processor with `larex-action run`. This needs a LAREX version with connected processors.
 - **Breaking:** Remove `larex_actions.fastapi`, the `fastapi` extra, `DispatchVerifier`, `NonceStore`, `DispatchVerificationError`, and the preflight and parameter-value request models. LAREX no longer sends requests to processors, so dispatch secrets and public addresses are gone.
 - Send heartbeats during the whole run from the SDK, independently of the handler.
+- Treat `401`, `403`, and `404` answers that don't come from LAREX as an outage and retry them, because a reverse proxy sends them while LAREX restarts.
 - Retry `pull_input()` and file downloads until LAREX's heartbeat timeout has passed since the last successful heartbeat, like result uploads but with at least three attempts, instead of three attempts in total, and log a warning at most once a minute while retrying. `RetryPolicy(read_attempts=...)` now defaults to `None` and still sets a fixed number of attempts; `read_attempts=3` restores the previous behavior.
 - Fix an `OverflowError` after 1,024 retries of one operation, reachable with `heartbeat_failure_grace=math.inf` or a long `result_window`.
 

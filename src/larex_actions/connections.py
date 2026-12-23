@@ -39,12 +39,16 @@ class ConnectionStore:
     def read(self) -> list[Connection]:
         try:
             content = json.loads(self.path.read_text(encoding="utf-8"))
+            return [
+                Connection(address=item["address"], name=item["name"], token=item["token"])
+                for item in content["connections"]
+            ]
         except FileNotFoundError:
             return []
-        return [
-            Connection(address=item["address"], name=item["name"], token=item["token"])
-            for item in content["connections"]
-        ]
+        except (ValueError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"{self.path} is damaged; delete it and run larex-action connect again"
+            ) from error
 
     def save(self, connection: Connection) -> None:
         others = [item for item in self.read() if item.address != connection.address]
@@ -55,22 +59,28 @@ class ConnectionStore:
 
     def read_status(self) -> dict[str, Any] | None:
         try:
-            return json.loads(self.status_path.read_text(encoding="utf-8"))
+            status = json.loads(self.status_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             return None
+        return status if isinstance(status, dict) else None
 
     def write_status(self, status: dict[str, Any]) -> None:
         self._write(self.status_path, status)
 
     def _write_connections(self, connections: list[Connection]) -> None:
-        self._write(self.path, {"connections": [asdict(item) for item in connections]})
+        self._write(
+            self.path, {"connections": [asdict(item) for item in connections]}, durable=True
+        )
 
-    def _write(self, path: Path, content: dict[str, Any]) -> None:
+    def _write(self, path: Path, content: dict[str, Any], *, durable: bool = False) -> None:
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor, name = tempfile.mkstemp(dir=self.folder, prefix=f".{path.name}-")
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
                 json.dump(content, file, indent=2)
+                if durable:
+                    file.flush()
+                    os.fsync(file.fileno())
             Path(name).replace(path)
         except BaseException:
             Path(name).unlink(missing_ok=True)

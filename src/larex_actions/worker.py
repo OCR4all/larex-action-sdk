@@ -6,7 +6,7 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from importlib import metadata
 from typing import Any
@@ -14,10 +14,11 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from .choices import load_choices
+from .choices import ParameterValueProvider, load_choices
 from .connections import Connection, ConnectionStore
 from .models import ActionDispatchPayload
 from .processor import Processor
+from .retry import answered_by_larex
 from .run import ActiveRun, ClaimedRun
 
 WORKER_PROTOCOL_VERSIONS = [2]
@@ -28,6 +29,7 @@ REJECTED_RETRY_SECONDS = 300.0
 DUPLICATE_WORKER_SECONDS = 30.0
 CONNECTION_CHECK_SECONDS = 2.0
 STATUS_SECONDS = 10.0
+STOP_REPORT_SECONDS = 5.0
 CLEANUP_SECONDS = 15.0
 CLAIM_END_SECONDS = 2.0
 STOPPED_MESSAGE = "The processor was stopped during the run"
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 class Link:
-    def __init__(self, connection: Connection) -> None:
+    def __init__(self, connection: Connection, providers: Iterable[str]) -> None:
         self.connection = connection
         self.http = httpx.AsyncClient(
             base_url=f"{connection.api_url}/worker/",
@@ -49,11 +51,15 @@ class Link:
         self.known = False
         self.greeted_at = 0.0
         self.offered = False
-        self.choices_due = False
+        self.choices_due: dict[str, asyncio.Event] = {name: asyncio.Event() for name in providers}
         self.claim_id: str | None = None
         self.claim_error: Exception | None = None
         self.paused_until = 0.0
         self.action_states: dict[str, str] = {}
+
+    def request_choices(self) -> None:
+        for due in self.choices_due.values():
+            due.set()
 
     def report(self, state: str, level: int = logging.INFO) -> None:
         if state != self.state:
@@ -80,7 +86,7 @@ class Worker:
         self._capacity = capacity
         self._session = uuid.uuid4().hex
         self._links: dict[str, Link] = {}
-        self._link_tasks: dict[str, asyncio.Task[None]] = {}
+        self._link_tasks: dict[str, asyncio.Future[Any]] = {}
         self._runs: dict[asyncio.Task[None], ActiveRun] = {}
         self._last_served: str | None = None
         self._turn = asyncio.Event()
@@ -122,25 +128,29 @@ class Worker:
         self._store.status_path.unlink(missing_ok=True)
 
     async def _stop_run(self, run: ActiveRun) -> None:
-        if not run.started:
+        if run.started:
+            logger.warning("Stopping run %s, because the processor is shutting down", run.id)
+        else:
             run.abandon()
-            if not await run.release():
-                await run.report("failed", STOPPED_MESSAGE)
-            return
-        logger.warning("Stopping run %s, because the processor is shutting down", run.id)
-        await run.report("failed", STOPPED_MESSAGE)
-        run.abandon()
-        await run.wait(CLEANUP_SECONDS)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._give_up(run), STOP_REPORT_SECONDS)
+        if run.started:
+            run.abandon()
+            await run.wait(CLEANUP_SECONDS)
+
+    async def _give_up(self, run: ActiveRun) -> None:
+        if run.started or not await run.release():
+            await run.report("failed", STOPPED_MESSAGE)
 
     async def _watch_connections(self) -> None:
         reported: str | None = None
         while True:
             try:
                 connections = {item.address: item for item in self._store.read()}
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                if reported != repr(error):
-                    reported = repr(error)
-                    logger.error("Could not read %s: %r", self._store.path, error)
+            except (OSError, ValueError) as error:
+                if reported != str(error):
+                    reported = str(error)
+                    logger.error("Could not read the connections: %s", error)
             else:
                 await self._apply_connections(connections)
                 if not connections and reported != "none":
@@ -150,17 +160,21 @@ class Worker:
 
     async def _apply_connections(self, connections: Mapping[str, Connection]) -> None:
         for address, link in list(self._links.items()):
-            if connections.get(address) != link.connection:
-                del self._links[address]
-                task = self._link_tasks.pop(address)
+            task = self._link_tasks[address]
+            if connections.get(address) != link.connection or task.done():
+                del self._links[address], self._link_tasks[address]
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 await link.http.aclose()
                 logger.info("%s: Connection removed", address)
         for address, connection in connections.items():
             if address not in self._links:
-                link = self._links[address] = Link(connection)
-                self._link_tasks[address] = asyncio.create_task(self._serve(link))
+                providers = self._processor.choice_providers
+                link = self._links[address] = Link(connection, providers)
+                self._link_tasks[address] = asyncio.gather(
+                    self._serve(link),
+                    *(self._keep_choices(link, name, item) for name, item in providers.items()),
+                )
 
     async def _serve(self, link: Link) -> None:
         failures = 0
@@ -169,9 +183,6 @@ class Worker:
             try:
                 if not link.known:
                     await self._say_hello(link)
-                if link.choices_due:
-                    link.choices_due = False
-                    await self._send_choices(link)
                 if await self._wait_for_run(link):
                     failures = 0
             except httpx.HTTPStatusError as error:
@@ -205,7 +216,7 @@ class Worker:
                 logging.ERROR,
             )
             return DUPLICATE_WORKER_SECONDS
-        if code == 429 or code >= 500:
+        if code == 429 or code >= 500 or not answered_by_larex(response):
             return None
         if code == 401:
             state = "LAREX no longer accepts this connection; run larex-action connect again"
@@ -233,11 +244,10 @@ class Worker:
                 ],
             },
         )
-        response.raise_for_status()
-        answer = response.json()
+        answer = _json_object(response)
         link.known = True
         link.greeted_at = time.monotonic()
-        link.choices_due = bool(self._processor.choice_providers)
+        link.request_choices()
         link.connected_state = f"Connected as {answer.get('connectionName')}"
         link.report(link.connected_state)
         states = {item["id"]: item["state"] for item in answer.get("actions", [])}
@@ -253,8 +263,11 @@ class Worker:
                 )
         link.action_states = states
 
-    async def _send_choices(self, link: Link) -> None:
-        for name, provider in self._processor.choice_providers.items():
+    async def _keep_choices(self, link: Link, name: str, provider: ParameterValueProvider) -> None:
+        failures = 0
+        while True:
+            await link.choices_due[name].wait()
+            link.choices_due[name].clear()
             body: dict[str, Any] = {"provider": name}
             try:
                 choices = await load_choices(provider)
@@ -262,8 +275,28 @@ class Worker:
             except Exception as error:
                 logger.exception("Could not load the choices %s", name)
                 body["error"] = f"{type(error).__name__}: {error}"[:2000]
-            response = await link.http.put("choices", json=body)
-            response.raise_for_status()
+            try:
+                response = await link.http.put("choices", json=body)
+            except (httpx.HTTPError, ValueError) as error:
+                failures += 1
+                logger.warning("Could not send the choices %s: %s", name, type(error).__name__)
+            else:
+                if response.is_success:
+                    failures = 0
+                    continue
+                message = _error_message(response)
+                logger.warning(
+                    "%s: LAREX didn't accept the choices %s (HTTP %d) %s",
+                    link.connection.address,
+                    name,
+                    response.status_code,
+                    message,
+                )
+                if response.status_code < 500 and answered_by_larex(response):
+                    continue
+                failures += 1
+            await asyncio.sleep(_retry_delay(failures))
+            link.choices_due[name].set()
 
     async def _wait_for_run(self, link: Link) -> bool:
         link.interrupt.clear()
@@ -283,10 +316,10 @@ class Worker:
         response = await self._interruptible_wait(link, free)
         if response is None:
             return False
-        response.raise_for_status()
-        answer = response.json()
+        answer = _json_object(response)
         requests = answer.get("requests") or []
-        link.choices_due = link.choices_due or "choices" in requests
+        if "choices" in requests:
+            link.request_choices()
         link.known = link.known and "hello" not in requests
         if answer.get("runAvailable"):
             self._offer(link)
@@ -327,7 +360,10 @@ class Worker:
                 and self.free_capacity
                 and (link := self._next_link()) is not None
             ):
-                await self._claim_run(link)
+                try:
+                    await self._claim_run(link)
+                except Exception:
+                    logger.exception("%s: Could not start a run", link.connection.address)
 
     def _next_link(self) -> Link | None:
         links = list(self._links.values())
@@ -347,9 +383,10 @@ class Worker:
                     "claimId": link.claim_id,
                 },
             )
-            response.raise_for_status()
-            claimed = response.json().get("run")
-        except (httpx.HTTPError, ValueError, RuntimeError) as error:
+            claimed = _json_object(response).get("run")
+            if claimed is not None and not {"runId", "secret"} <= set(claimed):
+                raise ValueError("LAREX sent an incomplete run")
+        except (httpx.HTTPError, ValueError, RuntimeError, TypeError) as error:
             link.claim_error = error
             return
         finally:
@@ -394,8 +431,9 @@ class Worker:
                 self._runs.pop(task, None)
             logger.info("%s: Run %s ended", run.connection.address, run.id)
             for link in self._links.values():
-                link.offered = link.known
-                link.choices_due = bool(self._processor.choice_providers)
+                if link.known:
+                    link.offered = True
+                    link.request_choices()
             self._capacity_changed()
             self._turn.set()
 
@@ -422,12 +460,20 @@ class Worker:
 
 
 def _retry_delay(failures: int) -> float:
-    return min(2.0 ** (failures - 1), MAX_RETRY_SECONDS) * random.uniform(0.75, 1.25)
+    return min(2.0 ** min(failures - 1, 10), MAX_RETRY_SECONDS) * random.uniform(0.75, 1.25)
 
 
 async def _wait_until_set(event: asyncio.Event, seconds: float) -> None:
     with suppress(TimeoutError):
         await asyncio.wait_for(event.wait(), seconds)
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    response.raise_for_status()
+    content = response.json()
+    if not isinstance(content, dict):
+        raise ValueError("LAREX sent an unexpected answer")
+    return content
 
 
 def _error_message(response: httpx.Response) -> str:
