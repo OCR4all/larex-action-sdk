@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,7 @@ RUN_PATH_MARKER = "/public/actions/"
 class Connection:
     address: str
     name: str
-    token: str
+    token: str = field(repr=False)
 
     @property
     def api_url(self) -> str:

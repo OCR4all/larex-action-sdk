@@ -45,3 +45,7 @@ def is_retryable(response: httpx.Response) -> bool:
     if response.status_code in {401, 403, 404}:
         return not answered_by_larex(response)
     return response.status_code in {408, 429, 502, 503, 504}
+
+
+def is_permanent_rejection(response: httpx.Response) -> bool:
+    return response.is_client_error and not is_retryable(response) and answered_by_larex(response)

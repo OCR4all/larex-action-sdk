@@ -67,6 +67,11 @@ def _parser() -> argparse.ArgumentParser:
 
     disconnect = commands.add_parser("disconnect", help="remove a connection on both sides")
     disconnect.add_argument("address")
+    disconnect.add_argument(
+        "--force",
+        action="store_true",
+        help="remove the connection here even if LAREX can't be reached",
+    )
     disconnect.set_defaults(command=_disconnect)
     return parser
 
@@ -191,13 +196,20 @@ def _disconnect(options: argparse.Namespace) -> int:
             headers={"Authorization": f"Bearer {connection.token}"},
             timeout=15.0,
         )
-        removed = response.is_success or response.status_code == 401
+        removed = response.status_code == 204 or (
+            response.status_code == 401 and answered_by_larex(response)
+        )
     except httpx.TransportError:
         removed = False
+    if not removed and not options.force:
+        raise CommandError(
+            f"{address} didn't confirm the disconnection, so the connection is still configured. "
+            "Try again, or add --force if this LAREX no longer exists."
+        )
     store.remove(address)
     print(f"Disconnected from {address}")
     if not removed:
-        print("LAREX could not be told; an admin should also disconnect the processor there.")
+        print("LAREX didn't confirm it; if it still exists, an admin should disconnect it there.")
     return 0
 
 

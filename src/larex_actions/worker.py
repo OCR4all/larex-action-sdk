@@ -18,7 +18,7 @@ from .choices import ParameterValueProvider, load_choices
 from .connections import Connection, ConnectionStore
 from .models import ActionDispatchPayload
 from .processor import Processor
-from .retry import answered_by_larex
+from .retry import is_permanent_rejection
 from .run import ActiveRun, ClaimedRun
 
 WORKER_PROTOCOL_VERSIONS = [2]
@@ -121,8 +121,12 @@ class Worker:
             asyncio.wait({claims}, timeout=CLAIM_END_SECONDS),
             *(self._stop_run(run) for run in list(self._runs.values())),
         )
-        claims.cancel()
-        await asyncio.gather(claims, *tasks, *self._link_tasks.values(), return_exceptions=True)
+        waiting = [task for task, run in self._runs.items() if not run.started]
+        for task in [claims, *waiting]:
+            task.cancel()
+        await asyncio.gather(
+            claims, *waiting, *tasks, *self._link_tasks.values(), return_exceptions=True
+        )
         for link in self._links.values():
             await link.http.aclose()
         self._store.status_path.unlink(missing_ok=True)
@@ -216,7 +220,7 @@ class Worker:
                 logging.ERROR,
             )
             return DUPLICATE_WORKER_SECONDS
-        if code == 429 or code >= 500 or not answered_by_larex(response):
+        if not is_permanent_rejection(response):
             return None
         if code == 401:
             state = "LAREX no longer accepts this connection; run larex-action connect again"
@@ -292,7 +296,7 @@ class Worker:
                     response.status_code,
                     message,
                 )
-                if response.status_code < 500 and answered_by_larex(response):
+                if is_permanent_rejection(response):
                     continue
                 failures += 1
             await asyncio.sleep(_retry_delay(failures))
@@ -383,8 +387,17 @@ class Worker:
                     "claimId": link.claim_id,
                 },
             )
-            claimed = _json_object(response).get("run")
-            if claimed is not None and not {"runId", "secret"} <= set(claimed):
+            answer = _json_object(response)
+            if "run" not in answer:
+                raise ValueError("LAREX omitted the claim result")
+            claimed = answer["run"]
+            if claimed is not None and (
+                not isinstance(claimed, dict)
+                or not all(
+                    isinstance(claimed.get(key), str) and claimed[key].strip()
+                    for key in ("runId", "secret")
+                )
+            ):
                 raise ValueError("LAREX sent an incomplete run")
         except (httpx.HTTPError, ValueError, RuntimeError, TypeError) as error:
             link.claim_error = error

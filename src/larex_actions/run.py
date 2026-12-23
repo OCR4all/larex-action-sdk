@@ -18,7 +18,7 @@ from .connections import Connection
 from .exceptions import ActionCancelled
 from .models import ActionDispatchPayload
 from .processor import ActionHandler
-from .retry import RetryPolicy, answered_by_larex
+from .retry import RetryPolicy, is_permanent_rejection
 
 HEARTBEAT_SECONDS = 15.0
 START_WINDOW_SECONDS = 90.0
@@ -225,8 +225,7 @@ class ActiveRun(ClaimedRun):
 def _refused_with(error: Exception) -> int | None:
     if not isinstance(error, httpx.HTTPStatusError):
         return None
-    code = error.response.status_code
-    return code if 400 <= code < 500 and answered_by_larex(error.response) else None
+    return error.response.status_code if is_permanent_rejection(error.response) else None
 
 
 def _describe(error: BaseException) -> str:
