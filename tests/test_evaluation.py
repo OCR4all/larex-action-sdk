@@ -23,9 +23,8 @@ from larex_actions import (
     ResultBuilder,
     RetryPolicy,
 )
-from larex_actions.fastapi import create_larex_action_app
 
-from .conftest import PROCESSOR_ID, SECRET, dispatch_payload, signed_dispatch, signed_preflight
+from .conftest import PROCESSOR_ID, dispatch_payload
 
 
 def report(**overrides: Any) -> EvaluationReport:
@@ -183,51 +182,6 @@ async def test_evaluation_completion_honors_cancellation() -> None:
         with pytest.raises(ActionCancelled):
             await client.complete_evaluation(report())
     assert len(paths) == 2
-
-
-@pytest.mark.asyncio
-async def test_fastapi_preflight_advertises_explicit_report_support() -> None:
-    async def process(_ctx: ActionContext) -> None:
-        raise AssertionError("preflight must not run the handler")
-
-    app = create_larex_action_app(
-        processor_id=PROCESSOR_ID,
-        dispatch_secret=SECRET,
-        handler=process,
-        processor_capabilities={"evaluationReports": True},
-    )
-    body, headers = signed_preflight()
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.post("/preflight", content=body, headers=headers)
-    assert response.status_code == 200
-    assert response.json()["capabilities"]["evaluationReports"] is True
-
-
-@pytest.mark.parametrize("kind", ["TRAINING", "EVALUATION"])
-@pytest.mark.asyncio
-async def test_fastapi_accepts_signed_dataset_dispatch(kind: str) -> None:
-    calls: list[str] = []
-
-    async def process(ctx: ActionContext) -> None:
-        assert ctx.payload.dataset_id == "dataset-1"
-        assert ctx.payload.project_id is None
-        calls.append(ctx.payload.kind)
-
-    app = create_larex_action_app(
-        processor_id=PROCESSOR_ID,
-        dispatch_secret=SECRET,
-        handler=process,
-    )
-    payload = dataset_payload(kind).model_dump(mode="json", by_alias=True)
-    body, headers = signed_dispatch(payload=payload)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.post("/dispatch", content=body, headers=headers)
-    assert response.status_code == 200
-    assert calls == [kind]
 
 
 @pytest.mark.parametrize("kind", ["TRAINING", "EVALUATION"])

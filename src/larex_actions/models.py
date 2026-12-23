@@ -135,21 +135,6 @@ def _validate_integration_capabilities(capabilities: ActionCapabilities) -> None
         raise ValueError("INTEGRATION actions cannot advertise managed result capabilities")
 
 
-class PreflightRequest(LarexModel):
-    protocol_version: Literal[1] = Field(alias="protocolVersion")
-    request_id: str = Field(alias="requestId")
-    processor_id: str = Field(alias="processorId")
-    capabilities: ActionCapabilities = Field(default_factory=ActionCapabilities)
-
-
-class PreflightResponse(LarexModel):
-    status: Literal["ok"] = "ok"
-    protocol_version: Literal[1] = Field(default=PROTOCOL_VERSION, alias="protocolVersion")
-    request_id: str = Field(alias="requestId")
-    processor_id: str = Field(alias="processorId")
-    capabilities: ActionCapabilities
-
-
 class ParameterChoice(LarexModel):
     value: Any
     label: str
@@ -175,38 +160,6 @@ class ParameterChoice(LarexModel):
         if len(value) > 256:
             raise ValueError("label must not exceed 256 characters")
         return value
-
-
-class ParameterValuesCapabilities(LarexModel):
-    parameter_choice_defaults: bool = Field(default=False, alias="parameterChoiceDefaults")
-
-
-class ParameterValuesRequest(LarexModel):
-    protocol_version: Literal[1] = Field(alias="protocolVersion")
-    request_id: str = Field(alias="requestId")
-    processor_id: str = Field(alias="processorId")
-    providers: list[str]
-    capabilities: ParameterValuesCapabilities = Field(default_factory=ParameterValuesCapabilities)
-
-    @model_validator(mode="after")
-    def validate_providers(self) -> ParameterValuesRequest:
-        if not self.providers:
-            raise ValueError("providers must not be empty")
-        if len(self.providers) > 100:
-            raise ValueError("providers must not contain more than 100 entries")
-        if any(not provider or len(provider) > 64 for provider in self.providers):
-            raise ValueError("provider names must contain 1 to 64 characters")
-        if len(set(self.providers)) != len(self.providers):
-            raise ValueError("providers must not contain duplicates")
-        return self
-
-
-class ParameterValuesResponse(LarexModel):
-    status: Literal["ok"] = "ok"
-    protocol_version: Literal[1] = Field(default=PROTOCOL_VERSION, alias="protocolVersion")
-    request_id: str = Field(alias="requestId")
-    processor_id: str = Field(alias="processorId")
-    values: dict[str, list[ParameterChoice]]
 
 
 class ActionDispatchPayload(LarexModel):

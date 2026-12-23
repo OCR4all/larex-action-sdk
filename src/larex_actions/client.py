@@ -12,7 +12,7 @@ import re
 import time
 import warnings
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -90,7 +90,12 @@ class ActionClient:
         run_id: str | None = None,
         kind: ActionKind | None = None,
         evaluation_output_mode: str | None = None,
+        resolve_url: Callable[[str], str] | None = None,
     ) -> None:
+        self._resolve_url = resolve_url or str
+        pull_url, heartbeat_url, result_url = map(
+            self._resolve_url, (pull_url, heartbeat_url, result_url)
+        )
         self._trusted_origin = _validate_callback_urls(
             pull_url=pull_url,
             heartbeat_url=heartbeat_url,
@@ -109,6 +114,7 @@ class ActionClient:
         self._owns_client = client is None
         self._cancel_requested = False
         self._cancelled_reported = False
+        self._finished = False
         self._supports_incremental_page_results = supports_incremental_page_results
         self._supports_custom_file_results = supports_custom_file_results
         self._supports_evaluation_reports = supports_evaluation_reports
@@ -149,6 +155,7 @@ class ActionClient:
         result_max_attempts: int | None = None,
         result_retry_backoff: float | None = None,
         result_retry_max_backoff: float | None = None,
+        resolve_url: Callable[[str], str] | None = None,
     ) -> ActionClient:
         return cls(
             pull_url=payload.pull_url,
@@ -173,6 +180,7 @@ class ActionClient:
             run_id=payload.run_id,
             kind=payload.kind,
             evaluation_output_mode=payload.evaluation_output_mode,
+            resolve_url=resolve_url,
         )
 
     @property
@@ -182,6 +190,14 @@ class ActionClient:
     @property
     def seconds_since_last_heartbeat(self) -> float:
         return time.monotonic() - (self._last_heartbeat_at or self._created_at)
+
+    @property
+    def finished(self) -> bool:
+        return self._finished or self._cancelled_reported
+
+    def record_heartbeat(self, *, cancel_requested: bool) -> None:
+        self._last_heartbeat_at = time.monotonic()
+        self._cancel_requested = self._cancel_requested or cancel_requested
 
     async def __aenter__(self) -> ActionClient:
         return self
@@ -286,6 +302,7 @@ class ActionClient:
             self._cancelled_reported = True
             return heartbeat
 
+        self._finished = self._finished or status == "failed"
         self._cancel_requested = self._cancel_requested or heartbeat.cancel_requested
         if raise_on_cancel:
             await self._raise_if_cancel_requested(status_message=status_message, log=log)
@@ -466,8 +483,8 @@ class ActionClient:
             started = time.perf_counter()
             response: httpx.Response | None = None
             try:
-                self._validate_download_url(file.download_url)
-                response = await self._client.get(file.download_url, headers=self._auth_headers())
+                url = self._download_url(file)
+                response = await self._client.get(url, headers=self._auth_headers())
                 response.raise_for_status()
                 content = response.content
                 break
@@ -508,11 +525,11 @@ class ActionClient:
             response: httpx.Response | None = None
             byte_count = 0
             try:
-                self._validate_download_url(file.download_url)
+                url = self._download_url(file)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 async with self._client.stream(
                     "GET",
-                    file.download_url,
+                    url,
                     headers=self._auth_headers(),
                 ) as received_response:
                     response = received_response
@@ -880,6 +897,7 @@ class ActionClient:
                     attempt=attempt,
                 )
                 raise
+            self._finished = self._finished or status != "running"
             self._log_transport(
                 operation,
                 "completed",
@@ -1065,6 +1083,11 @@ class ActionClient:
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret}"}
 
+    def _download_url(self, file: ActionFile) -> str:
+        url = self._resolve_url(file.download_url)
+        self._validate_download_url(url)
+        return url
+
     def _validate_download_url(self, url: str) -> None:
         if not self._enforce_url_security:
             return
@@ -1079,9 +1102,22 @@ class ActionClient:
 
 
 class ActionContext:
-    def __init__(self, *, payload: ActionDispatchPayload, client: ActionClient) -> None:
+    def __init__(
+        self,
+        *,
+        payload: ActionDispatchPayload,
+        client: ActionClient,
+        temp_dir: Path | None = None,
+    ) -> None:
         self.payload = payload
         self.client = client
+        self._temp_dir = temp_dir
+
+    @property
+    def temp_dir(self) -> Path:
+        if self._temp_dir is None:
+            raise RuntimeError("temp_dir is only available in runs started by a Processor")
+        return self._temp_dir
 
     @property
     def run_id(self) -> str:
@@ -1333,6 +1369,10 @@ def _parse_url(url: str, field_name: str) -> SplitResult:
     return parsed
 
 
+def require_https_or_local(url: str) -> None:
+    _require_https_or_local(_parse_url(url, "The LAREX address"), True, "The LAREX address")
+
+
 def _require_https_or_local(
     parsed: SplitResult,
     allow_insecure_local_urls: bool,
@@ -1529,6 +1569,7 @@ def _is_local_or_private_host(host: str) -> bool:
             normalized == "localhost"
             or normalized.endswith(".localhost")
             or normalized.endswith(".local")
+            or normalized.endswith(".internal")
             or ("." not in normalized and ":" not in normalized)
         )
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:

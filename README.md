@@ -3,22 +3,14 @@
 > This SDK is work in progress. The public API can still change before LAREX
 > Actions and the SDK are considered stable.
 
-Framework-neutral Python SDK for building [LAREX](https://github.com/OCR4all/larex)
-Action processors with signed dispatch verification, typed payloads, and cooperative
-run cancellation.
+Python SDK for building [LAREX](https://github.com/OCR4all/larex) Action processors.
 
-The core package verifies LAREX dispatch requests, parses typed run/input payloads,
-sends heartbeats, downloads selected files, uploads result manifests, and helps
-processors acknowledge cancellation cleanly. FastAPI support is available as an
-optional convenience extra.
+A processor fetches its runs from LAREX over HTTPS, so it needs no public address, no
+open port and no shared secret. It can run on a server, a cluster or a workstation and
+serve several LAREX instances at the same time. The SDK provides the worker, the
+`larex-action` command, typed inputs, downloads, progress, cancellation and result uploads.
 
 ## Installation
-
-```bash
-uv add "larex-action-sdk[fastapi]"
-```
-
-For framework-neutral usage only:
 
 ```bash
 uv add larex-action-sdk
@@ -26,11 +18,26 @@ uv add larex-action-sdk
 
 ## Quickstart
 
-```python
-import os
+Describe the Action in `actions/process.yml`, next to the Python file that loads it:
 
-from larex_actions import ActionContext
-from larex_actions.fastapi import create_larex_action_app
+```yaml
+version: 2
+id: my-action
+name: My Action
+description: Returns the PAGE XML of every page.
+targets: [PAGE]
+inputs:
+  xml: {level: required}
+outputs:
+  xml:
+    enabled: true
+locking: {mode: PAGES}
+```
+
+Create the processor:
+
+```python
+from larex_actions import ActionContext, Processor
 
 
 async def process(ctx: ActionContext) -> None:
@@ -42,38 +49,63 @@ async def process(ctx: ActionContext) -> None:
             raise_on_cancel=True,
         )
         results = ctx.result_builder()
-        if page.xml:
-            xml_bytes = await ctx.download_bytes(page.xml[0])
-            results.add_xml_bytes(
-                page_id=page.id,
-                content=xml_bytes,
-                file_name=f"{page.name}-processed.xml",
-            )
+        xml_bytes = await ctx.download_bytes(page.xml[0])
+        results.add_xml_bytes(
+            page_id=page.id,
+            content=xml_bytes,
+            file_name=f"{page.name}-processed.xml",
+        )
         await ctx.submit_page_results(page.id, results, f"Finished {page.name}")
 
     await ctx.complete(message="Done")
 
 
-app = create_larex_action_app(
-    processor_id="my-processor",
-    dispatch_secret=os.environ["LAREX_DISPATCH_HMAC_SECRET"],
-    handler=process,
-    max_concurrent_runs=1,
-)
+processor = Processor("My processor", package="my-processor")
+processor.action("actions/process.yml", process)
 ```
+
+Register it in `pyproject.toml`:
+
+```toml
+[project.entry-points."larex_actions"]
+my-processor = "my_processor:processor"
+```
+
+Connect it to a LAREX once and start it:
+
+```bash
+uv run larex-action connect https://larex.example.org
+uv run larex-action run
+```
+
+`connect` shows a code that an instance admin enters in LAREX under **Administration →
+Actions → Processors**. The connection stays valid across restarts and updates of both sides.
+
+| Command | Effect |
+| --- | --- |
+| `larex-action connect <address>` | Connects the processor to a LAREX |
+| `larex-action run` | Fetches and processes runs until it's stopped |
+| `larex-action connections` | Lists connections; fails if the processor isn't running |
+| `larex-action disconnect <address>` | Removes a connection on both sides |
+
+| Variable | Meaning |
+| --- | --- |
+| `LAREX_MAX_CONCURRENT_RUNS` | Runs processed at the same time (default `1`) |
+| `LAREX_STATE_DIR` | Folder for the connections (default `/data/larex` in containers, otherwise `~/.larex-action`) |
+| `LAREX_WORKER_NAME` | Name of this worker (default: host name) |
 
 ## Documentation
 
 The full guide lives in the LAREX documentation under
 [Processor SDK](https://docs.larex.kallimachos.de/actions/processor-sdk/overview):
 
-- [Quickstart](https://docs.larex.kallimachos.de/actions/processor-sdk/quickstart): running a processor, adapter routes, concurrency, and capabilities
+- [Quickstart](https://docs.larex.kallimachos.de/actions/processor-sdk/quickstart): creating, connecting and running a processor
 - [Inputs and Targets](https://docs.larex.kallimachos.de/actions/processor-sdk/inputs): pulled input, targets, input requirements, image types, and dataset items
 - [Results](https://docs.larex.kallimachos.de/actions/processor-sdk/results): result builder, page submissions, image variants, custom files, and run outcomes
 - [Progress and Cancellation](https://docs.larex.kallimachos.de/actions/processor-sdk/progress-and-cancellation): progress, heartbeats, and cooperative cancellation
-- [Dynamic Parameter Values](https://docs.larex.kallimachos.de/actions/processor-sdk/parameter-values): processor-provided parameter allowlists
+- [Dynamic Parameter Values](https://docs.larex.kallimachos.de/actions/processor-sdk/parameter-values): choices that come from the processor
 - [Retries and Logging](https://docs.larex.kallimachos.de/actions/processor-sdk/retries-and-logging): `RetryPolicy` and transport diagnostics
-- [Framework-Neutral Processors](https://docs.larex.kallimachos.de/actions/processor-sdk/framework-neutral): `DispatchVerifier`, worker queues, and security
+- [Worker Protocol](https://docs.larex.kallimachos.de/actions/processor-sdk/worker-protocol): the HTTP API for processors without this SDK
 
 Training, evaluation, and integration processors are described in
 [Dataset Model Training](https://docs.larex.kallimachos.de/actions/training),
@@ -83,7 +115,7 @@ Training, evaluation, and integration processors are described in
 ## Development
 
 ```bash
-uv sync --all-extras
+uv sync
 uv run ruff format .
 uv run ruff check .
 uv run pyright

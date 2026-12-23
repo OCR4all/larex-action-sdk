@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "larex-action-sdk"
 version = "0.30.0"
-description = "Framework-neutral Python SDK for building LAREX Action processors."
+description = "Python SDK for building LAREX Action processors."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -15,7 +15,6 @@ authors = [
 keywords = ["larex", "ocr", "actions", "processors"]
 classifiers = [
   "Development Status :: 3 - Alpha",
-  "Framework :: FastAPI",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
@@ -27,12 +26,11 @@ classifiers = [
 dependencies = [
   "httpx>=0.28,<1",
   "pydantic>=2.12,<3",
+  "pyyaml>=6,<7",
 ]
 
-[project.optional-dependencies]
-fastapi = [
-  "fastapi>=0.115,<1"
-]
+[project.scripts]
+larex-action = "larex_actions.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/OCR4all/larex-action-sdk"
@@ -41,11 +39,11 @@ Issues = "https://github.com/OCR4all/larex-action-sdk/issues"
 
 [dependency-groups]
 dev = [
-  "fastapi>=0.115,<1",
   "pyright>=1.1.407",
   "pytest>=8.3,<9",
   "pytest-asyncio>=0.25,<1",
-  "ruff>=0.9,<1"
+  "ruff>=0.9,<1",
+  "types-pyyaml>=6,<7"
 ]
 
 [tool.hatch.build.targets.wheel]

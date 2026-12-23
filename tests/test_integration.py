@@ -8,14 +8,12 @@ from pydantic import ValidationError
 
 from larex_actions import (
     ActionClient,
-    ActionContext,
     ActionDispatchPayload,
     ActionInput,
     ResultBuilder,
 )
-from larex_actions.fastapi import create_larex_action_app
 
-from .conftest import PROCESSOR_ID, SECRET, dispatch_payload, signed_dispatch
+from .conftest import PROCESSOR_ID, dispatch_payload
 
 
 def payload(dataset: bool = False) -> ActionDispatchPayload:
@@ -135,28 +133,3 @@ async def test_integration_completes_with_message_and_rejects_files_before_http(
     assert len(requests) == 1
     assert b"Exported 1 page" in requests[0].content
     assert b'"files":[]' in requests[0].content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("dataset", [False, True])
-async def test_fastapi_accepts_signed_integration_dispatch(dataset: bool) -> None:
-    calls: list[str] = []
-
-    async def integrate(ctx: ActionContext) -> None:
-        calls.append(ctx.payload.kind)
-
-    app = create_larex_action_app(
-        processor_id=PROCESSOR_ID,
-        dispatch_secret=SECRET,
-        handler=integrate,
-        processor_capabilities={"incrementalPageResults": False, "customFileResults": False},
-    )
-    data = payload(dataset).model_dump(mode="json", by_alias=True)
-    data["secret"] = "run-secret"
-    body, headers = signed_dispatch(payload=data)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as http:
-        response = await http.post("/dispatch", content=body, headers=headers)
-    assert response.status_code == 200
-    assert calls == ["INTEGRATION"]

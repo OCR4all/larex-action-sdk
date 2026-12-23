@@ -41,7 +41,7 @@ jobs:
           enable-cache: true
       - name: Verify package
         run: |
-          uv sync --locked --all-extras
+          uv sync --locked
           uv run ruff format --check .
           uv run ruff check .
           uv run pyright
