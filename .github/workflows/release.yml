@@ -71,7 +71,17 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Check for a prepared version
+        id: version
+        run: |
+          version=$(uv version --short)
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            echo "automatic=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Version $version is prepared but untagged. Skipping automatic versioning until v$version is released."
+          fi
       - name: Run python-semantic-release
+        if: steps.version.outputs.automatic == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           FORCE_LEVEL: ${{ inputs.force || 'auto' }}

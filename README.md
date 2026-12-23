@@ -13,8 +13,11 @@ serve several LAREX instances at the same time. The SDK provides the worker, the
 ## Installation
 
 ```bash
-uv add larex-action-sdk
+uv add 'larex-action-sdk>=0.40.0,<0.41'
 ```
+
+Upgrading from 0.30? Follow the [migration notes](CHANGELOG.md#migrating-from-030).
+Version 0.40 needs a LAREX server that supports connected processors.
 
 ## Quickstart
 
@@ -86,7 +89,7 @@ Actions → Processors**. The connection stays valid across restarts and updates
 | `larex-action connect <address>` | Connects the processor to a LAREX |
 | `larex-action run` | Fetches and processes runs until it's stopped |
 | `larex-action connections` | Lists connections; fails if the processor isn't running |
-| `larex-action disconnect <address>` | Removes a connection on both sides |
+| `larex-action disconnect <address>` | Removes a connection on both sides. If LAREX can't confirm it, the command fails and keeps the connection; `--force` removes it anyway, for a LAREX that no longer exists. |
 
 | Variable | Meaning |
 | --- | --- |
@@ -123,12 +126,19 @@ uv run pytest
 uv build
 ```
 
-Releases are automated by the `python-semantic-release` workflow. Conventional
-commits on `main` determine the next version (`feat` → minor, `fix`/`perf` →
-patch, and breaking changes → major). The workflow verifies the package, updates
+The release workflow normally uses `python-semantic-release` on `main`.
+Features and breaking changes bump the minor version while the SDK is below
+1.0. Fixes and performance improvements bump the patch version. The workflow verifies the package, updates
 `pyproject.toml` and `uv.lock`, creates the release commit/tag and GitHub release.
 Run it manually from the Actions tab when you need to force a bump level or
 create a prerelease.
+
+For a prepared version such as 0.40.0, update `pyproject.toml`, `uv.lock` and
+the changelog together. While the corresponding tag is missing, the workflow
+runs verification and skips automatic versioning. When ready, publish a stable
+GitHub release for the exact verified commit with the matching tag
+(`v0.40.0`). This triggers PyPI publication. Automatic versioning resumes
+on subsequent changes. Refresh processor lockfiles from PyPI after publication.
 
 Configure a repository secret named `RELEASE_TOKEN` with a GitHub token that has
 Contents read/write access. A PAT is required so the generated

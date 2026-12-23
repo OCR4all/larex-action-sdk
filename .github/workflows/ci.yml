@@ -13,9 +13,14 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: uv sync
+      - run: uv sync --locked
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run pyright
       - run: uv run pytest
       - run: uv build
+      - name: Smoke test the installed wheel
+        run: |
+          uv venv "$RUNNER_TEMP/sdk-wheel"
+          uv pip install --python "$RUNNER_TEMP/sdk-wheel/bin/python" dist/*.whl
+          "$RUNNER_TEMP/sdk-wheel/bin/larex-action" --help

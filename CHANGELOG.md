@@ -2,38 +2,33 @@
 
 ## Unreleased
 
-- **Breaking:** Processors now fetch their runs from LAREX. Declare Actions with `Processor` and definitions with `version: 2`, connect once with `larex-action connect`, and start the processor with `larex-action run`. This needs a LAREX version with connected processors.
-- **Breaking:** Remove `larex_actions.fastapi`, the `fastapi` extra, `DispatchVerifier`, `NonceStore`, `DispatchVerificationError`, and the preflight and parameter-value request models. LAREX no longer sends requests to processors, so dispatch secrets and public addresses are gone.
-- Send heartbeats during the whole run from the SDK, independently of the handler.
-- Treat `401`, `403`, and `404` answers that don't come from LAREX as an outage and retry them, because a reverse proxy sends them while LAREX restarts.
-- Retry `pull_input()` and file downloads until LAREX's heartbeat timeout has passed since the last successful heartbeat, like result uploads but with at least three attempts, instead of three attempts in total, and log a warning at most once a minute while retrying. `RetryPolicy(read_attempts=...)` now defaults to `None` and still sets a fixed number of attempts; `read_attempts=3` restores the previous behavior.
-- Fix an `OverflowError` after 1,024 retries of one operation, reachable with `heartbeat_failure_grace=math.inf` or a long `result_window`.
-
-- Warn about the deprecated `result_max_attempts`, `result_retry_backoff`, and `result_retry_max_backoff` arguments with a `FutureWarning` that Python shows by default and that points at the caller's line, also when they are passed to `ActionClient.from_dispatch(...)`.
-
-- Remove the `/ready` route. LAREX never polled it, and dispatches beyond `max_concurrent_runs` are queued rather than refused.
-
-- Add `RetryPolicy`, passed as `retry=` to `ActionClient` and `ActionClient.from_dispatch(...)`, for all retry and failure-tolerance settings. `result_max_attempts`, `result_retry_backoff`, and `result_retry_max_backoff` are deprecated and still apply.
-- Retry heartbeats, `pull_input()`, and file downloads on connection failures and transient HTTP responses, three attempts each; heartbeats use a 15-second request timeout (`RetryPolicy.heartbeat_request_timeout`).
-- Retry result uploads with waits of at most 30 seconds until LAREX's heartbeat timeout has passed since the last successful heartbeat, instead of four attempts, and log a warning at most once a minute while retrying. `RetryPolicy(result_window=...)` sets a fixed window instead, and `heartbeat_failure_grace=math.inf` waits until LAREX answers.
-- Raise `ResultSubmissionError` when LAREX answers a result upload with a failed run, instead of treating the results as delivered.
-- Let `check_cancelled()` reuse a heartbeat younger than `cancel_check_interval` (default one second) instead of sending one per call; `run_subprocess` cancellation polling follows the same interval.
-- Let `check_cancelled()` and running `heartbeat()`/`log()` calls log and continue when LAREX is unreachable or answers with a transient error, raising only after LAREX's heartbeat timeout (`heartbeatTimeoutSeconds` from the dispatch, 30 minutes when LAREX does not send it, overridable with `RetryPolicy.heartbeat_failure_grace`) without a successful heartbeat. Heartbeats with a run report, failure reports, and cancellation acknowledgements still raise.
-- Add `retry=` to `create_larex_action_app` to pass a `RetryPolicy` without a custom `client_factory`.
-- Add `seconds_since_last_heartbeat` to `ActionClient` and `ActionContext` so processors can react to an outage before the SDK raises.
-
-- Reject a second image with the same page and variant in `ResultBuilder` and `ResultManifest`. One page can return several image variants, such as binary and grayscale.
-
-- Add `ParameterChoice.default` so a parameter value provider can mark the choice LAREX preselects. The flag is only sent when the discovery request announces `capabilities.parameterChoiceDefaults`, so older LAREX versions are unaffected.
-
-- Accept XML-only `EVALUATION` items when `inputRequirements.images.level` is `OPTIONAL` or `NONE`; training items still require images.
-- Expose optional detected image type metadata and accepted image types; validate constrained inputs without changing protocol version 1.
-
-- Support `INTEGRATION` dispatches and inputs on projects/editor selections or datasets.
-- Validate image-only, XML-only, and combined integration inputs without mandatory dataset splits.
-- Reject integration result files, reports, and incremental submissions locally; reuse status/message callbacks.
-
 <!-- version list -->
+
+## v0.40.0
+
+### Migrating from 0.30
+
+- **Breaking change.** Processors now fetch work from LAREX using worker protocol 2.
+  Upgrade LAREX to a version with connected processors before switching workers.
+  The input and result payloads still use protocol 1.
+- Replace the FastAPI app with a `Processor`, register your async handlers and
+  version 2 YAML definitions, and declare a `larex_actions` entry point.
+  See the [quickstart](README.md#quickstart).
+- Remove the `fastapi` extra, inbound routes and dispatch secrets. The SDK no longer
+  provides `larex_actions.fastapi`, `DispatchVerifier`, `NonceStore`,
+  `DispatchVerificationError`, or preflight and parameter-value request models.
+- Persist `LAREX_STATE_DIR`, run `larex-action connect <address>` and start
+  `larex-action run`. Review the definitions in LAREX. Use a distinct
+  `LAREX_WORKER_NAME` for each replica sharing a connection.
+
+### Worker behavior
+
+- Workers send heartbeats independently of the handler, refresh parameter choices
+  and share capacity across connected LAREX instances.
+- Workers reuse their claim ID after incomplete replies and retry transient
+  heartbeat and completion failures. Proxy errors no longer confirm disconnection.
+- A failed disconnect leaves the connection configured for a retry; `--force` removes
+  it anyway. Connection representations omit the token.
 
 ## v0.30.0 (2026-11-24)
 
